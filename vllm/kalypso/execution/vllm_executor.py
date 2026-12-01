@@ -1,7 +1,9 @@
 # execution/vllm_executor.py
 import json
+import time
 from fastapi import Request
-from vllm.entrypoints.openai.protocol import CompletionRequest, ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.kalypso.pin_registry import PinnedRequestRegistry
 from vllm.kalypso import op_usage
 
@@ -85,7 +87,7 @@ class VLLMExecutor(LLMExecutor):
         priority: int = 0
     ) -> CompletionResult:
         # Import lazily to avoid a cycle while api_server imports Kalypso.
-        from vllm.entrypoints.openai.api_server import create_chat_completion
+        from vllm.entrypoints.openai.chat_completion.api_router import create_chat_completion
 
         req = self._build_chat_request(prompt, max_tokens, pin, priority)
         prompt_items = len(prompt) if isinstance(prompt, list) else 1
@@ -98,6 +100,7 @@ class VLLMExecutor(LLMExecutor):
             f"prompt_items={prompt_items}"
         )
 
+        t0 = time.perf_counter()
         gen = await create_chat_completion(
             request=req,
             raw_request=raw_request,
@@ -113,7 +116,7 @@ class VLLMExecutor(LLMExecutor):
 
         raw = gen.body.decode("utf-8")
         data = json.loads(raw)
-        op_usage.record(data.get("usage"))
+        op_usage.record(data.get("usage"), time.perf_counter() - t0)
         request_id = data["id"]
         self._log(
             "[vllm-exec] "
@@ -146,7 +149,7 @@ class VLLMExecutor(LLMExecutor):
         priority: int = 0
     ) -> CompletionResult:
         # Import lazily to avoid a cycle while api_server imports Kalypso.
-        from vllm.entrypoints.openai.api_server import create_completion
+        from vllm.entrypoints.openai.completion.api_router import create_completion
 
         req = self._build_request(prompt, max_tokens, pin, priority)
         prompt_len = len(prompt) if isinstance(prompt, str) else 1
@@ -159,6 +162,7 @@ class VLLMExecutor(LLMExecutor):
             f"prompt_len={prompt_len}"
         )
 
+        t0 = time.perf_counter()
         gen = await create_completion(
             request=req,
             raw_request=raw_request,
@@ -174,7 +178,7 @@ class VLLMExecutor(LLMExecutor):
 
         raw = gen.body.decode("utf-8")
         data = json.loads(raw)
-        op_usage.record(data.get("usage"))
+        op_usage.record(data.get("usage"), time.perf_counter() - t0)
         request_id = data["id"]
         self._log(
             "[vllm-exec] "
