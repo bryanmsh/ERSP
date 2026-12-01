@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -198,13 +199,19 @@ class QueryProcessor:
                     "elapsed_seconds": monotonic() - started_at,
                     "scope": "process_delta",
                 })
+                op_stats = op_usage.snapshot_and_reset()
+                # Full record (incl. per-call latencies) goes to a file; the console gets a summary.
+                stats_dir = Path(os.environ.get("KALYPSO_STATS_DIR", "kalypso_stats"))
+                stats_dir.mkdir(parents=True, exist_ok=True)
+                with open(stats_dir / f"{query_id}.json", "w") as f:
+                    json.dump({"kv": stats, "ops": op_stats}, f, sort_keys=True)
                 print(
                     "[QueryProcessor] QUERY_KV_STATS "
                     + json.dumps(stats, sort_keys=True)
                 )
                 print(
                     "[QueryProcessor] OP_TOKEN_STATS "
-                    + json.dumps(op_usage.snapshot_and_reset(), sort_keys=True)
+                    + json.dumps(op_usage.summarize(op_stats), sort_keys=True)
                 )
 
     def start_stuck_monitor(self, engine_client):

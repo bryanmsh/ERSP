@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Unit tests for ECExampleConnector.
-"""
+"""Unit tests for ECExampleConnector."""
 
 import os
 from unittest.mock import Mock, patch
@@ -18,6 +16,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -41,6 +40,36 @@ class MockRequest:
     def get_num_encoder_embeds(self, input_id: int) -> int:
         assert input_id < len(self._token_counts)
         return self._token_counts[input_id]
+
+
+def test_metadata_preserves_repeated_item_positions():
+    request = MockRequest("request", ["A", "B", "A"], [4, 4, 4])
+    resolver = Mock()
+    resolver.fields_for.return_value = {"image_grid_thw"}
+    for feature in request.mm_features:
+        feature.data = Mock()
+        feature.data.get_data.return_value = {"image_grid_thw": torch.tensor([1, 2, 2])}
+    items = collect_ec_item_metadata(request.mm_features, resolver)
+    assert items == {
+        "A": {"metadata": {"image_grid_thw": [1, 2, 2]}, "item_indices": [0, 2]},
+        "B": {"metadata": {"image_grid_thw": [1, 2, 2]}, "item_indices": [1]},
+    }
+
+
+def test_audio_metadata_survives_processor_cache_hit():
+    resolver = Mock()
+    resolver.fields_for.return_value = {"audio_num_tokens"}
+    feature = MultiModalFeatureSpec(
+        data=None,
+        modality="audio",
+        identifier="audio",
+        mm_position=PlaceholderRange(
+            offset=0, length=4, is_embed=torch.tensor([False, True, True, False])
+        ),
+    )
+    assert collect_ec_item_metadata([feature], resolver) == {
+        "audio": {"metadata": {"audio_num_tokens": [2]}, "item_indices": [0]}
+    }
 
 
 @pytest.fixture
@@ -123,15 +152,15 @@ class TestECExampleConnectorBasics:
 
 
 class TestCacheExistence:
-    """Test cache existence checking using has_caches() API."""
+    """Test cache existence checking using has_cache_item() API."""
 
-    def test_has_caches_all_exist_3_items(
+    def test_has_cache_item_all_exist_3_items(
         self,
         mock_vllm_config_producer,
         mock_vllm_config_consumer,
         mock_request_with_3_mm,
     ):
-        """Test has_caches returns True when all 3 caches exist."""
+        """Test has_cache_item returns True when all 3 caches exist."""
         # Test for producer first
         producer = ECExampleConnector(
             vllm_config=mock_vllm_config_producer,
@@ -146,8 +175,11 @@ class TestCacheExistence:
             encoder_cache[mm_hash] = torch.randn(10, 768)
             producer.save_caches(encoder_cache, mm_hash)
 
-        # Test using has_caches API
-        producer_result = producer.has_caches(mock_request_with_3_mm)
+        # Test using has_cache_item API
+        producer_result = [
+            producer.has_cache_item(mm_feature.identifier)
+            for mm_feature in mock_request_with_3_mm.mm_features
+        ]
 
         # Assert
         assert len(producer_result) == 3
@@ -159,14 +191,17 @@ class TestCacheExistence:
             role=ECConnectorRole.SCHEDULER,
         )
 
-        # Test using has_caches API
-        consumer_result = consumer.has_caches(mock_request_with_3_mm)
+        # Test using has_cache_item API
+        consumer_result = [
+            consumer.has_cache_item(mm_feature.identifier)
+            for mm_feature in mock_request_with_3_mm.mm_features
+        ]
 
         # Assert
         assert len(consumer_result) == 3
         assert all(consumer_result), f"Expected all True, got {consumer_result}"
 
-    def test_has_caches_none_exist(
+    def test_has_cache_item_none_exist(
         self, mock_vllm_config_producer, mock_request_with_3_mm
     ):
         """Test has_caches returns False when no caches exist."""
@@ -176,13 +211,16 @@ class TestCacheExistence:
         )
 
         # Test without creating any files
-        result = connector.has_caches(mock_request_with_3_mm)
+        result = [
+            connector.has_cache_item(mm_feature.identifier)
+            for mm_feature in mock_request_with_3_mm.mm_features
+        ]
 
         # Assert
         assert len(result) == 3
         assert not any(result), f"Expected all False, got {result}"
 
-    def test_has_caches_partial_exist(
+    def test_has_cache_item_partial_exist(
         self, mock_vllm_config_producer, mock_request_with_3_mm
     ):
         """Test has_caches with some caches existing (1 of 3)."""
@@ -197,7 +235,10 @@ class TestCacheExistence:
         connector.save_caches(encoder_cache, mm_hash_second)
 
         # Test
-        result = connector.has_caches(mock_request_with_3_mm)
+        result = [
+            connector.has_cache_item(mm_feature.identifier)
+            for mm_feature in mock_request_with_3_mm.mm_features
+        ]
 
         # Assert
         assert len(result) == 3
@@ -221,9 +262,10 @@ class TestStateManagement:
         # Initial state should be empty
         assert len(connector._mm_datas_need_loads) == 0
 
-        # Update state for all 3 items
-        for i in range(3):
-            connector.update_state_after_alloc(mock_request_with_3_mm, index=i)
+        # Update state for all 3 items (mock cache existence)
+        with patch.object(connector, "has_cache_item", return_value=True):
+            for i in range(3):
+                connector.update_state_after_alloc(mock_request_with_3_mm, index=i)
 
         # Check state updated for all 3
         assert len(connector._mm_datas_need_loads) == 3
@@ -243,9 +285,10 @@ class TestStateManagement:
             role=ECConnectorRole.SCHEDULER,
         )
 
-        # Setup state for all 3 items
-        for i in range(3):
-            connector.update_state_after_alloc(mock_request_with_3_mm, index=i)
+        # Setup state for all 3 items (mock cache existence)
+        with patch.object(connector, "has_cache_item", return_value=True):
+            for i in range(3):
+                connector.update_state_after_alloc(mock_request_with_3_mm, index=i)
 
         # Build metadata
         scheduler_output = Mock(spec=SchedulerOutput)
@@ -286,9 +329,10 @@ class TestStateManagement:
             role=ECConnectorRole.SCHEDULER,
         )
 
-        # Add state
-        for i in range(3):
-            connector.update_state_after_alloc(mock_request_with_3_mm, index=i)
+        # Add state (mock cache existence)
+        with patch.object(connector, "has_cache_item", return_value=True):
+            for i in range(3):
+                connector.update_state_after_alloc(mock_request_with_3_mm, index=i)
         assert len(connector._mm_datas_need_loads) == 3
 
         # Build metadata (should clear state)
@@ -323,8 +367,11 @@ class TestCacheSaving:
             encoder_cache[mm_hash] = torch.randn(10, 768)
             connector.save_caches(encoder_cache, mm_hash)
 
-        # Verify all files exist using has_caches
-        result = connector.has_caches(mock_request_with_3_mm)
+        # Verify all files exist using has_cache_item
+        result = [
+            connector.has_cache_item(mm_feature.identifier)
+            for mm_feature in mock_request_with_3_mm.mm_features
+        ]
         assert all(result), f"Not all caches were saved: {result}"
 
         # Verify each file's content
@@ -347,10 +394,9 @@ class TestCacheSaving:
         # Save should not raise but also not create file
         connector.save_caches(encoder_cache, mm_hash)
 
-        # Verify file doesn't exist using has_caches
-        mock_request = MockRequest("req_consumer", [mm_hash], [10])
-        result = connector.has_caches(mock_request)
-        assert not result[0], "Consumer should not save caches"
+        # Verify file doesn't exist using has_cache_item
+        result = connector.has_cache_item(mm_hash)
+        assert not result, "Consumer should not save caches"
 
 
 class TestCacheLoading:
@@ -459,6 +505,89 @@ class TestCacheLoading:
 
         # Cache should remain empty
         assert len(encoder_cache) == 0
+
+    def test_start_load_caches_pins_device_to_current_rank(
+        self, mock_vllm_config_producer, mock_vllm_config_consumer
+    ):
+        """Load must pin to the selected device under tensor parallelism."""
+        # Produce a real cache file so the load path has something to open.
+        producer = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer,
+            role=ECConnectorRole.WORKER,
+        )
+        mm_hash = "rank_pinning_hash"
+        producer.save_caches({mm_hash: torch.zeros(4, 8)}, mm_hash)
+
+        consumer = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.WORKER,
+        )
+        metadata = ECExampleConnectorMetadata()
+        metadata.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+        consumer.bind_connector_metadata(metadata)
+
+        mock_platform = Mock()
+        mock_platform.device_type = "cuda"
+        mock_platform.is_cuda_alike.return_value = True
+        mock_platform.current_device.return_value = 2
+
+        # Simulate running on TP rank 2 without requiring a multi-GPU host.
+        captured: dict = {}
+
+        def fake_load_file(filename, device):
+            captured["device"] = device
+            return {"ec_cache": torch.zeros(4, 8)}
+
+        with (
+            patch("vllm.platforms.current_platform", mock_platform),
+            patch("safetensors.torch.load_file", side_effect=fake_load_file),
+        ):
+            encoder_cache: dict[str, torch.Tensor] = {}
+            consumer.start_load_caches(encoder_cache=encoder_cache)
+
+        assert captured["device"] == "cuda:2", (
+            f"Expected device='cuda:2' (pinned to current rank), "
+            f"got {captured['device']!r}. A bare 'cuda' string makes "
+            "safetensors load onto cuda:0, which breaks non-rank-0 TP workers."
+        )
+
+    def test_start_load_caches_non_cuda_platform_uses_device_type(
+        self, mock_vllm_config_producer, mock_vllm_config_consumer
+    ):
+        """Non-CUDA platforms pass `device_type` through unchanged (no rank suffix)."""
+        producer = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer,
+            role=ECConnectorRole.WORKER,
+        )
+        mm_hash = "cpu_device_hash"
+        producer.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+
+        consumer = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.WORKER,
+        )
+        metadata = ECExampleConnectorMetadata()
+        metadata.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+        consumer.bind_connector_metadata(metadata)
+
+        mock_platform = Mock()
+        mock_platform.device_type = "cpu"
+        mock_platform.is_cuda_alike.return_value = False
+
+        captured: dict = {}
+
+        def fake_load_file(filename, device):
+            captured["device"] = device
+            return {"ec_cache": torch.zeros(2, 4)}
+
+        with (
+            patch("vllm.platforms.current_platform", mock_platform),
+            patch("safetensors.torch.load_file", side_effect=fake_load_file),
+        ):
+            encoder_cache: dict[str, torch.Tensor] = {}
+            consumer.start_load_caches(encoder_cache=encoder_cache)
+
+        assert captured["device"] == "cpu"
 
 
 class TestFilenameGeneration:
@@ -594,16 +723,13 @@ class TestEdgeCases:
         with pytest.raises(FileNotFoundError):
             connector.start_load_caches(encoder_cache=encoder_cache)
 
-    def test_has_caches_empty_request(self, mock_vllm_config_producer):
-        """Test has_caches with request that has no MM data."""
+    def test_has_cache_item_empty_request(self, mock_vllm_config_producer):
+        """Test has_cache_item with a nonexistent identifier."""
         connector = ECExampleConnector(
             vllm_config=mock_vllm_config_producer,
             role=ECConnectorRole.SCHEDULER,
         )
 
-        mock_request = MockRequest("req_empty", [], [])
+        result = connector.has_cache_item("nonexistent_hash")
 
-        result = connector.has_caches(mock_request)
-
-        assert len(result) == 0
-        assert result == []
+        assert result is False

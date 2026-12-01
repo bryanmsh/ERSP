@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import model_validator
-from pydantic.dataclasses import dataclass
-from typing_extensions import Self
 
 from vllm.config.utils import config
 from vllm.utils.hashing import safe_hash
@@ -16,7 +14,6 @@ StructuredOutputsBackend = Literal[
 
 
 @config
-@dataclass
 class StructuredOutputsConfig:
     """Dataclass which contains structured outputs config for the engine."""
 
@@ -25,8 +22,6 @@ class StructuredOutputsConfig:
     regex, etc) by default. With "auto", we will make opinionated choices
     based on request contents and what the backend libraries currently support,
     so the behavior is subject to change in each release."""
-    disable_fallback: bool = False
-    """If `True`, vLLM will not fallback to a different backend on error."""
     disable_any_whitespace: bool = False
     """If `True`, json output will always be compact without any whitespace.
     If `False`, the model may generate whitespace between JSON fields,
@@ -46,8 +41,7 @@ class StructuredOutputsConfig:
     """Whether to use structured input for reasoning."""
 
     def compute_hash(self) -> str:
-        """
-        WARNING: Whenever a new field is added to this config,
+        """WARNING: Whenever a new field is added to this config,
         ensure that it is included in the factors list if
         it affects the computation graph.
 
