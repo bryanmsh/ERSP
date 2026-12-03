@@ -20,3 +20,4 @@ hf_token*
 
 # Model outputs that contain SemEval sentences
 experiments/results/runs/*/client_output.json
+experiments/results/medec/runs/

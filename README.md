@@ -4,7 +4,7 @@ UMass Amherst ERSP project working with [Kalypso](https://github.com/goodluck-ho
 
 ## Layout
 
-- `kalypso/`: Kalypso's source code, imported with `git subtree` from upstream commit `a77c625f88ef878825e9c3f43df13ca809433ecf`. We haven't modified it.
+- `kalypso/`: Kalypso vLLM 0.32.0, imported without source changes from upstream commit `31b99e4aeae663959a7e594836e43b95b49052fa`. The original SemEval environment is available at ERSP commit `82ee03332`.
 - `experiments/`: setup scripts, benchmark clients, and results. Start with `experiments/README.md`.
 
 ## Updating Kalypso from upstream

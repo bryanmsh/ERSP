@@ -40,7 +40,65 @@ You need Python 3.10 or newer on your own machine. Kalypso itself runs in a Moda
    ```
    Never put the token in the code or the repo.
 
-## Running it
+## MEDEC filter baselines
+
+Put the supplied `MEDEC-TrainingSet-1000.csv` in `experiments/data/`. The
+old bundled file had 10 rows and upstream 0.32.0 no longer bundles it.
+
+```powershell
+python experiments/scripts/client_medec_filters.py --data-path experiments/data/MEDEC-TrainingSet-1000.csv --out experiments/results/medec/manifest.json --validate-only
+$env:PYTHONUTF8 = "1"
+python -m modal run experiments/modal/kalypso_app.py::medec_filters --scope both --workload all
+```
+
+The launch runs all three 200-note pilots first, then all three 1,000-note
+workloads, including the pilot notes. Use `--scope pilot|full` and
+`--workload one|two|three` to rerun individual experiments. The Modal volume
+and Hugging Face secret from Setup are reused.
+
+| Workload | Pilot gold flow | Full gold flow |
+|---|---:|---:|
+| Any medical error | 200 → 111 | 1,000 → 572 |
+| Any → management | 200 → 111 → 54 | 1,000 → 572 → 300 |
+| Any → management or diagnosis → management | 200 → 111 → 95 → 54 | 1,000 → 572 → 505 → 300 |
+
+The manifest records the CSV fingerprint, pilot IDs, and the 300 shared
+final gold-positive IDs. The pilot takes the first 200 IDs ranked by the
+SHA-256 digest of `42:<Text ID>` and processes them in ID order.
+
+Each serial Kalypso query sends one CSV tuple containing only `Text ID`
+and the full `Text`. `Error Flag` and `Error Type` are used for gold
+validation and scoring. The CSV's `data`, `Sentences`, annotations and
+corrections are unused. The next stage receives only tuples returned
+by Kalypso. Scoring follows Kalypso's baseline filter verdict semantics.
+
+Before inference, the runner uses the server tokenizer and Kalypso's
+actual chat messages to verify the active 32,768-token context limit.
+The filter reserves its upstream default of eight response tokens.
+A note that does not fit at any stage is excluded from that workload
+and recorded by ID. End-to-end accuracy and recall use the entire
+selected sample, counting excluded notes as predicted negative. Stage
+accuracy uses the notes actually evaluated at that stage.
+The local check in `results/medec/context-fit-local.json` found a maximum
+of 673 prompt tokens and zero exclusions across the full sample.
+
+GPU results are local to `experiments/results/medec/runs/`. Each workload
+gets a fresh server. Modal prefers an A100 80 GB and can fall back to an L40S
+or H100. Reports identify the GPU for timing comparisons. They record model
+pass counts, stage and end-to-end scores, management recall, request and
+workload timings, throughput, and available server cache/token stats.
+The server uses vLLM's native sampler for these greedy filters. Workload
+timing includes tuple preparation and excludes server startup and context
+preflight, which are reported separately.
+
+## Reproducing the original SemEval baseline
+
+Use the original tracked environment for the historical results below.
+
+```powershell
+git worktree add --detach ../ERSP-semeval 82ee03332
+Set-Location ../ERSP-semeval
+```
 
 From the root of the repo:
 

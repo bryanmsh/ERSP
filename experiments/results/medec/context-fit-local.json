@@ -1,0 +1,27 @@
+{
+  "method": "Local Hugging Face rendering of the vendored Kalypso prompt builders",
+  "tokenizer_model": "meta-llama/Llama-3.1-8B-Instruct",
+  "tokenizer_revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+  "transformers_version": "5.19.0",
+  "csv_sha256": "4ead4b60cbd1ad49f794414809869504b42922ae0ebe3a8cd61a3bc982d8e40e",
+  "configured_context_limit": 32768,
+  "reserved_response_tokens": 8,
+  "pilot": {
+    "notes": 200,
+    "max_input_tokens_by_stage": {
+      "any": 560,
+      "management_or_diagnosis": 599,
+      "management": 589
+    },
+    "excluded_ids": []
+  },
+  "full": {
+    "notes": 1000,
+    "max_input_tokens_by_stage": {
+      "any": 634,
+      "management_or_diagnosis": 673,
+      "management": 663
+    },
+    "excluded_ids": []
+  }
+}

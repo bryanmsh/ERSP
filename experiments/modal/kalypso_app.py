@@ -5,20 +5,21 @@ Run from the root of the ERSP repo. Each command runs one entrypoint:
     python -m modal run experiments/modal/kalypso_app.py::download  # get model weights (once)
     python -m modal run experiments/modal/kalypso_app.py::semeval   # SemEval restaurant sample
     python -m modal run experiments/modal/kalypso_app.py::medec     # Kalypso's MEDEC benchmark
+    python -m modal run experiments/modal/kalypso_app.py::medec_filters --scope pilot --workload one
 
 The first run builds the image, which takes a while. Modal caches it after
 that, so later runs start quickly unless the image definition changes.
 
 The image is:
   - Debian with Python 3.12
-  - PyTorch 2.9.0 built for CUDA 12.9 (Kalypso pins torch==2.9.0)
+  - PyTorch 2.13.0 built for CUDA 13.0 (Kalypso pins torch==2.13.0)
   - Kalypso installed from the kalypso/ folder in this repo, following the
     upstream README install steps
 
 We set VLLM_USE_PRECOMPILED=1 so the build downloads vLLM's compiled CUDA
 kernels instead of compiling them, which saves about an hour. This is safe
 because Kalypso only changes Python files. Its csrc/ folder (the CUDA code)
-is identical to vLLM v0.13.0rc4.
+is identical to the corresponding vLLM 0.32.0 base.
 """
 import json
 import time
@@ -29,13 +30,19 @@ import modal
 
 # Pinned versions. Change these together, not one at a time.
 PYTHON_VERSION = "3.12"
-TORCH_INDEX = "https://download.pytorch.org/whl/cu129"
-VLLM_BASE_COMMIT = "55f1fc1b1b4044e5b5055c968cf6d956a865476f"  # vLLM v0.13.0rc4
-KALYPSO_COMMIT = "a77c625f88ef878825e9c3f43df13ca809433ecf"  # upstream Kalypso
+TORCH_INDEX = "https://download.pytorch.org/whl/cu130"
+VLLM_BASE_COMMIT = "5df63a7203cdb9328d824a27b682e77c7b9928be"  # vLLM 0.32.0
+KALYPSO_COMMIT = "31b99e4aeae663959a7e594836e43b95b49052fa"
 
 # Model and server settings for baseline runs.
 MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
 SERVER_PORT = 8003  # the port Kalypso's benchmark clients use by default
+SERVER_ENV = {
+    "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+    # The Llama filters use greedy decoding. Use vLLM's native sampler
+    # to avoid building FlashInfer sampling kernels at startup.
+    "VLLM_USE_FLASHINFER_SAMPLER": "0",
+}
 SERVER_ARGS = [
     "--port", str(SERVER_PORT),
     "--gpu-memory-utilization", "0.9",
@@ -76,16 +83,17 @@ image = (
     # PyTorch goes in its own step since it's the biggest download. That way
     # Modal can reuse it when later steps change.
     .pip_install(
-        "torch==2.9.0", "torchvision==0.24.0", "torchaudio==2.9.0",
+        "torch==2.13.0", "torchvision==0.28.0", "torchaudio==2.11.0",
         index_url=TORCH_INDEX,
     )
     .env(
         {
             "VLLM_USE_PRECOMPILED": "1",
             "VLLM_PRECOMPILED_WHEEL_COMMIT": VLLM_BASE_COMMIT,
+            "VLLM_MAIN_CUDA_VERSION": "13.0",
             # kalypso/ was added with git subtree, so it has no .git folder
             # for the build to read its version from. Set it directly.
-            "SETUPTOOLS_SCM_PRETEND_VERSION": "0.13.0rc4",
+            "VLLM_VERSION_OVERRIDE": "0.32.0",
         }
     )
     # CI configs and docs aren't needed to run anything.
@@ -99,7 +107,7 @@ image = (
     # means Python runs the files in /root/kalypso directly.
     .run_commands(
         "pip install -U pip 'setuptools>=77.0.3,<81' wheel ninja cmake packaging",
-        f"cd /root/kalypso && pip install -r requirements/build.txt --extra-index-url {TORCH_INDEX}",
+        f"cd /root/kalypso && pip install -r requirements/build/cuda.txt --extra-index-url {TORCH_INDEX}",
         f"cd /root/kalypso && pip install -r requirements/common.txt --extra-index-url {TORCH_INDEX}",
         f"cd /root/kalypso && pip install -e . --no-build-isolation --extra-index-url {TORCH_INDEX}",
     )
@@ -204,7 +212,7 @@ def _wait_for_server(proc, log_path: str, timeout_s: int = 1200):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if proc.poll() is not None:
-            tail = Path(log_path).read_text(errors="replace")[-4000:]
+            tail = Path(log_path).read_text(errors="replace")[-12000:]
             raise RuntimeError(f"Server exited early. Last log lines:\n{tail}")
         try:
             r = requests.get(url, timeout=5)
@@ -229,7 +237,8 @@ def _parse_stats_lines(log_text: str, tag: str) -> list:
     return found
 
 
-def _serve_and_run(client_cmd: list, client_cwd: str, client_output_file: str | None = None) -> dict:
+def _serve_and_run(client_cmd: list, client_cwd: str, client_output_file: str | None = None,
+                   client_timeout: int = 3000, client_env: dict | None = None) -> dict:
     """Start Kalypso's server, run one benchmark client against it, and collect stats.
 
     Shared by every workload. Returns timings, logs, Kalypso's stats lines, peak
@@ -237,8 +246,14 @@ def _serve_and_run(client_cmd: list, client_cwd: str, client_output_file: str | 
     """
     import os
     import subprocess
+    import sysconfig
     import threading
+    from tempfile import mkdtemp
 
+    gpu = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+        text=True,
+    ).strip()
     log_path = "/tmp/server.log"
 
     # Track GPU memory in the background, every half second.
@@ -259,9 +274,26 @@ def _serve_and_run(client_cmd: list, client_cwd: str, client_output_file: str | 
     # local folder path, Kalypso then requests that path as the model name, and
     # every request fails with "model does not exist". Weights still load from
     # the Volume without it; vLLM only checks with Hugging Face.
+    # CUDA 13 pip packages provide nvcc and headers under nvidia/cu13.
+    # FlashInfer needs the toolkit location to compile kernels at startup.
+    cuda_home = Path(sysconfig.get_path("purelib")) / "nvidia" / "cu13"
+    # The pip runtime has versioned libraries. Supply the unversioned linker
+    # names used by FlashInfer using the installed runtime and GPU driver.
+    link_dir = Path(mkdtemp(prefix="kalypso-cuda-link-"))
+    (link_dir / "libcudart.so").symlink_to(cuda_home / "lib" / "libcudart.so.13")
+    library_cache = subprocess.check_output(["ldconfig", "-p"], text=True)
+    for line in library_cache.splitlines():
+        if line.lstrip().startswith("libcuda.so.1 "):
+            (link_dir / "libcuda.so").symlink_to(line.split(" => ", 1)[1])
+            break
     env = {
         **os.environ,
-        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+        "CUDA_HOME": str(cuda_home),
+        "PATH": os.pathsep.join((str(cuda_home / "bin"), os.environ["PATH"])),
+        "LIBRARY_PATH": os.pathsep.join(
+            filter(None, (str(link_dir), str(cuda_home / "lib"), os.environ.get("LIBRARY_PATH")))
+        ),
+        **SERVER_ENV,
     }
     server_start = time.perf_counter()
     with open(log_path, "w") as log_file:
@@ -277,7 +309,8 @@ def _serve_and_run(client_cmd: list, client_cwd: str, client_output_file: str | 
         phase["name"] = "workload"
         client_start = time.perf_counter()
         client = subprocess.run(
-            client_cmd, cwd=client_cwd, capture_output=True, text=True, timeout=3000,
+            client_cmd, cwd=client_cwd, capture_output=True, text=True,
+            timeout=client_timeout, env={**os.environ, **(client_env or {})},
         )
         client_seconds = time.perf_counter() - client_start
         time.sleep(2)  # let the server finish writing its stats lines
@@ -302,6 +335,7 @@ def _serve_and_run(client_cmd: list, client_cwd: str, client_output_file: str | 
         client_output = json.loads(Path(client_output_file).read_text(encoding="utf-8"))
 
     return {
+        "gpu": gpu,
         "server_startup_seconds": round(startup_seconds, 1),
         "client_wall_seconds": round(client_seconds, 3),
         "client_returncode": client.returncode,
@@ -324,13 +358,14 @@ def _run_info(workload: str, dataset: str, input_rows: int) -> dict:
         "input_rows": input_rows,
         "model": MODEL_ID,
         "server_args": SERVER_ARGS,
+        "server_env": SERVER_ENV,
         "kalypso_commit": KALYPSO_COMMIT,
     }
 
 
 def _split_outputs(run: dict, result: dict) -> dict:
     """Separate the small result summary from the bulky logs before sending them back."""
-    for key in ("server_startup_seconds", "client_wall_seconds", "client_returncode",
+    for key in ("gpu", "server_startup_seconds", "client_wall_seconds", "client_returncode",
                 "query_kv_stats", "op_token_stats", "peak_gpu_memory_mib"):
         result[key] = run[key]
     return {
@@ -351,13 +386,13 @@ GPU_FUNCTION = dict(
 
 
 @app.function(**GPU_FUNCTION)
-def run_medec() -> dict:
+def run_medec(csv_name: str) -> dict:
     """Kalypso's own MEDEC benchmark (filter + two maps), unmodified client."""
     import csv
     import re
     import sys
 
-    data_csv = f"{BENCH_DIR}/sample_data/MEDEC-TrainingSet-1000.csv"
+    data_csv = str(DATA_DIR / csv_name)
     with open(data_csv, newline="", encoding="utf-8") as f:
         input_rows = sum(1 for _ in csv.DictReader(f))
 
@@ -365,14 +400,58 @@ def run_medec() -> dict:
         [sys.executable, "client_medec_filter_map_map.py",
          "--model-name", MODEL_ID, "--port", str(SERVER_PORT)],
         client_cwd=BENCH_DIR,
+        client_env={"MEDEC_CSV": data_csv},
     )
     summary_match = re.search(r"Response Summary:\s*(\{.*?\n\})", run["client_stdout"], re.S)
     result = _run_info(
         "medec_filter_map_map",
-        "MEDEC sample bundled with Kalypso (sample_data/MEDEC-TrainingSet-1000.csv)",
+        f"MEDEC: {csv_name}",
         input_rows,
     )
     result["response_summary"] = json.loads(summary_match.group(1)) if summary_match else None
+    return _split_outputs(run, result)
+
+
+@app.function(**{**GPU_FUNCTION, "gpu": ["A100-80GB", "L40S", "H100"], "timeout": 14400})
+def run_medec_filters(csv_name: str, scope: str, workload: str) -> dict:
+    import sys
+
+    out_file = "/tmp/medec_filter_output.json"
+    run = _serve_and_run(
+        [sys.executable, "client_medec_filters.py", "--data-path", str(DATA_DIR / csv_name),
+         "--scope", scope, "--workload", workload, "--port", str(SERVER_PORT),
+         "--out", out_file],
+        client_cwd=str(SCRIPTS_DIR),
+        client_output_file=out_file,
+        client_timeout=12600,
+    )
+    output = run["client_output"] or {}
+    metrics = output.get("model_metrics") or {}
+    result = _run_info(f"medec_filters_{scope}_{workload}", csv_name, metrics.get("selected_notes", 0))
+    result.update(
+        {key: value for key, value in metrics.items() if key != "stages"},
+        stages=[
+            {key: value for key, value in stage.items() if key != "calls"}
+            for stage in metrics.get("stages", [])
+        ],
+        context_fit=output.get("context_fit"),
+        preflight_seconds=output.get("preflight_seconds"),
+    )
+    token_stats = [op for query in run["op_token_stats"] for op in query.values()]
+    if any("prompt_tokens" in op for op in token_stats):
+        totals = {
+            key: sum(op.get(key, 0) for op in token_stats)
+            for key in ("calls", "prompt_tokens", "cached_tokens", "generated_tokens",
+                        "materialized_tokens")
+        }
+        tokens = totals["prompt_tokens"]
+        totals["prefix_cache_hit_fraction"] = totals["cached_tokens"] / tokens if tokens else None
+        result["model_token_totals"] = totals
+    kv = run["query_kv_stats"]
+    if kv and all(query.get("kv_eviction_metric_available") for query in kv):
+        result["kv_blocks_evicted"] = sum(query["kv_blocks_evicted"] for query in kv)
+    if kv and all(query.get("llm_work_metrics_available") for query in kv):
+        result["preemptions"] = sum(query["preemptions"] for query in kv)
     return _split_outputs(run, result)
 
 
@@ -413,11 +492,11 @@ def run_semeval(csv_name: str) -> dict:
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results" if modal.is_local() else None
 
 
-def _save_run(name: str, out: dict):
+def _save_run(name: str, out: dict, parent=None):
     """Write a run's results and logs to experiments/results/runs/<name>_<timestamp>/."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    run_dir = RESULTS_DIR / "runs" / f"{name}_{stamp}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = (parent or RESULTS_DIR / "runs") / f"{name}_{stamp}"
+    run_dir.mkdir(parents=True)
     (run_dir / "result.json").write_text(json.dumps(out["result"], indent=2), encoding="utf-8")
     (run_dir / "client_stdout.txt").write_text(out["client_stdout"], encoding="utf-8")
     (run_dir / "client_stderr.txt").write_text(out["client_stderr"], encoding="utf-8")
@@ -426,8 +505,14 @@ def _save_run(name: str, out: dict):
         (run_dir / "client_output.json").write_text(
             json.dumps(out["client_output"], indent=2), encoding="utf-8"
         )
-    print(json.dumps(out["result"], indent=2))
+    preview = dict(out["result"])
+    for key in ("query_kv_stats", "op_token_stats", "final_pass_ids"):
+        if key in preview:
+            preview[key] = len(preview[key])
+    print(json.dumps(preview, indent=2))
     print(f"\nSaved to {run_dir}")
+    if out["result"]["client_returncode"]:
+        raise RuntimeError(f"Benchmark client failed. See {run_dir / 'client_stderr.txt'}")
 
 
 @app.local_entrypoint()
@@ -441,8 +526,33 @@ def download():
 
 
 @app.local_entrypoint()
-def medec():
-    _save_run("medec", run_medec.remote())
+def medec(csv: str = "MEDEC-TrainingSet-1000.csv"):
+    _save_run("medec", run_medec.remote(csv))
+
+
+@app.local_entrypoint()
+def medec_filters(scope: str = "pilot", workload: str = "all",
+                  csv: str = "MEDEC-TrainingSet-1000.csv"):
+    import subprocess
+    import sys
+
+    if scope not in {"pilot", "full", "both"} or workload not in {"one", "two", "three", "all"}:
+        raise ValueError("Use scope pilot/full/both and workload one/two/three/all")
+    if Path(csv).name != csv or not (DATA_DIR / csv).is_file():
+        raise FileNotFoundError(f"Place {csv} in {DATA_DIR}")
+    destination = RESULTS_DIR / "medec"
+    subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "client_medec_filters.py"),
+         "--data-path", str(DATA_DIR / csv), "--out", str(destination / "manifest.json"),
+         "--validate-only"],
+        check=True,
+    )
+    scopes = ("pilot", "full") if scope == "both" else (scope,)
+    workloads = ("one", "two", "three") if workload == "all" else (workload,)
+    for selected_scope in scopes:
+        for selected_workload in workloads:
+            output = run_medec_filters.remote(csv, selected_scope, selected_workload)
+            _save_run(f"{selected_scope}_{selected_workload}", output, destination / "runs")
 
 
 @app.local_entrypoint()
