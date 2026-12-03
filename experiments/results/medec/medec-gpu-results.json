@@ -1,4 +1,23 @@
 {
+  "about": {
+    "dataset": "MEDEC clinical notes. In this 1,000-note sample, 572 notes are marked as having a medical error and 428 have no marked error. There are 300 notes marked as having a management error.",
+    "test": "At each filter, Kalypso sends one full note and its ID to the model. Only notes that pass advance. The 200-note pilot is included in each full run.",
+    "filters": {
+      "one": [
+        "Any medical error"
+      ],
+      "two": [
+        "Any medical error",
+        "Management error"
+      ],
+      "three": [
+        "Any medical error",
+        "Management or diagnosis error",
+        "Management error"
+      ]
+    },
+    "gold": "The dataset's answer key. Gold counts show how many notes would pass each filter if the dataset labels were used. The model sees the note and its ID. The labels are used afterward to score its decisions."
+  },
   "runs": [
     {
       "run_utc": "2026-12-01T19:15:13+00:00",
