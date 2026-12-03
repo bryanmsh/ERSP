@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import _get_protocol_attrs  # type: ignore
+from unittest.mock import patch
 
 import pytest
 from transformers import (
-    PreTrainedTokenizer,
     PreTrainedTokenizerBase,
-    PreTrainedTokenizerFast,
+    TokenizersBackend,
+    tokenization_utils_base,
 )
 
 from vllm.tokenizers import TokenizerLike, get_tokenizer
+from vllm.tokenizers.hf import HfTokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 
 
@@ -23,22 +25,29 @@ def _assert_tokenizer_like(tokenizer: object):
 
 
 def test_tokenizer_like_protocol():
-    tokenizer = get_tokenizer("gpt2", use_fast=False)
-    assert isinstance(tokenizer, PreTrainedTokenizer)
-    _assert_tokenizer_like(tokenizer)
-
-    tokenizer = get_tokenizer("gpt2", use_fast=True)
-    assert isinstance(tokenizer, PreTrainedTokenizerFast)
+    tokenizer = get_tokenizer("openai-community/gpt2")
+    assert isinstance(tokenizer, TokenizersBackend)
     _assert_tokenizer_like(tokenizer)
 
     tokenizer = get_tokenizer(
-        "mistralai/Mistral-7B-Instruct-v0.3", tokenizer_mode="mistral"
+        "mistralai/Mistral-7B-Instruct-v0.3",
+        tokenizer_mode="mistral",
     )
     assert isinstance(tokenizer, MistralTokenizer)
     _assert_tokenizer_like(tokenizer)
 
+    tokenizer = get_tokenizer("deepseek-ai/DeepSeek-V3", tokenizer_mode="deepseek_v32")
+    assert isinstance(tokenizer, HfTokenizer)
 
-@pytest.mark.parametrize("tokenizer_name", ["facebook/opt-125m", "gpt2"])
+    # Verify it's a fast tokenizer (required for FastIncrementalDetokenizer)
+    assert isinstance(tokenizer, TokenizersBackend)
+    assert "DSV32" in tokenizer.__class__.__name__
+    _assert_tokenizer_like(tokenizer)
+
+
+@pytest.mark.parametrize(
+    "tokenizer_name", ["facebook/opt-125m", "openai-community/gpt2"]
+)
 def test_tokenizer_revision(tokenizer_name: str):
     # Assume that "main" branch always exists
     tokenizer = get_tokenizer(tokenizer_name, revision="main")
@@ -47,6 +56,20 @@ def test_tokenizer_revision(tokenizer_name: str):
     # Assume that "never" branch always does not exist
     with pytest.raises(OSError, match="not a valid git identifier"):
         get_tokenizer(tokenizer_name, revision="never")
+
+
+def test_hub_tokenizer_loads_from_local_snapshot():
+    """Transformers makes a Hub request per file when given a repo ID."""
+    with patch.object(
+        tokenization_utils_base,
+        "list_repo_templates",
+        wraps=tokenization_utils_base.list_repo_templates,
+    ) as list_repo_templates:
+        tokenizer = get_tokenizer("openai-community/gpt2")
+
+    assert isinstance(tokenizer, PreTrainedTokenizerBase)
+    assert tokenizer.name_or_path == "openai-community/gpt2"
+    list_repo_templates.assert_not_called()
 
 
 @pytest.mark.parametrize("tokenizer_name", ["BAAI/bge-base-en"])

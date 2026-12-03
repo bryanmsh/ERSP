@@ -41,7 +41,7 @@ class RequestQueue(ABC):
         pass
 
     @abstractmethod
-    def prepend_requests(self, requests: "RequestQueue") -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         """Prepend all requests from another queue to the front of this
         queue."""
         pass
@@ -71,11 +71,6 @@ class RequestQueue(ABC):
         """Iterate over the queue according to the policy."""
         pass
 
-    @abstractmethod
-    def __reversed__(self) -> Iterator[Request]:
-        """Iterate over the queue in reverse order."""
-        pass
-
 
 class FCFSRequestQueue(deque[Request], RequestQueue):
     """A first-come-first-served queue that supports deque operations."""
@@ -98,10 +93,14 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         """Prepend a request to the front of the queue."""
         self.appendleft(request)
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         """Prepend all requests from another queue to the front of this
-        queue."""
-        self.extendleft(reversed(requests))
+        queue.
+
+        Note: The requests will be prepended in reverse order of their
+        appearance in the `requests` queue.
+        """
+        self.extendleft(requests)
 
     def remove_request(self, request: Request) -> None:
         """Remove a specific request from the queue."""
@@ -128,14 +127,9 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         """Iterate over the queue according to FCFS policy."""
         return super().__iter__()
 
-    def __reversed__(self) -> Iterator[Request]:
-        """Iterate over the queue in reverse order."""
-        return super().__reversed__()
-
 
 class PriorityRequestQueue(RequestQueue):
-    """
-    A priority queue that supports heap operations.
+    """A priority queue that supports heap operations.
 
     Respects the ordering defined in the Request class, where
     requests with a smaller value of `priority` are processed first.
@@ -169,7 +163,7 @@ class PriorityRequestQueue(RequestQueue):
         front. Requests are ordered by (priority, arrival_time)."""
         self.add_request(request)
 
-    def prepend_requests(self, requests: RequestQueue) -> None:
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
         """Add all requests from another queue according to priority policy.
 
         Note: In a priority queue, there is no concept of prepending to the
@@ -201,10 +195,6 @@ class PriorityRequestQueue(RequestQueue):
         heap_copy = self._heap[:]
         while heap_copy:
             yield heapq.heappop(heap_copy)
-
-    def __reversed__(self) -> Iterator[Request]:
-        """Iterate over the queue in reverse priority order."""
-        return reversed(list(self))
 
 
 def create_request_queue(policy: SchedulingPolicy) -> RequestQueue:
